@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doorgeefverhaal</title>
+<style>
+:root{color-scheme:light dark}
+body{font:18px/1.45 system-ui,sans-serif;max-width:480px;margin:0 auto;padding:20px}
+h1,h2,.verhaal{font-family:Georgia,serif}
+.verhaal{font-size:1.5rem}
+input,button{box-sizing:border-box;width:100%;font:inherit;padding:14px;margin-top:12px;border-radius:12px;border:2px solid #8886}
+button{background:#c2366b;color:#fff;border:0;font-weight:700}
+button.alt{background:none;color:inherit;border:2px solid #8886}
+small{opacity:.7}
+</style>
+</head>
+<body>
+<h1>Doorgeefverhaal</h1>
+<p><small id="balk"></small></p>
+<main id="app"></main>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script>
+const VRAGEN=[
+ ['Een naam: wie doet er iets?','bijv. Oma'],
+ ['Een werkwoord: wat doet die persoon?','bijv. danst'],
+ ['Samen met wie? (naam)','bijv. Sinterklaas','samen met'],
+ ['Voorzetsel + zelfstandig naamwoord: waar?','bijv. op het dak'],
+ ['Terwijl wie? (naam)','bijv. de buurman','terwijl'],
+ ['Een werkwoord: wat doet die ander?','bijv. zingt'],
+ ['En dan omdat … (reden)','bijv. de koelkast leeg is','omdat']
+];
+const PRE='doorgeefverhaal-';
+const app=document.getElementById('app'), balk=document.getElementById('balk');
+const opslag={get(k){try{return JSON.parse(localStorage.getItem('dv-'+k))}catch(e){return null}},set(k,v){try{localStorage.setItem('dv-'+k,JSON.stringify(v))}catch(e){}}};
+const mijnId=opslag.get('id')||Math.random().toString(36).slice(2,12);opslag.set('id',mijnId);
+let naam=opslag.get('naam')||'', code='', isHost=false, peer=null, verbinding=null, staat=null, sleutel='';
+let H=null; const lijnen=new Map(); // alleen bij de spelleider
+
+function el(tag,tekst,cls){const e=document.createElement(tag);if(tekst!=null)e.textContent=tekst;if(cls)e.className=cls;return e}
+function knop(t,fn,cls){const b=el('button',t,cls);b.type='button';b.onclick=fn;return b}
+function toon(...n){app.replaceChildren(...n)}
+function veld(hint,waarde){const i=el('input');i.placeholder=hint;i.value=waarde||'';i.autocomplete='off';i.maxLength=100;return i}
+
+// ---------- spelleider ----------
+function zin(a){const h=x=>x.charAt(0).toUpperCase()+x.slice(1);
+ return `${h(a[0])} ${a[1]} samen met ${a[2]} ${a[3]}, terwijl ${a[4]} ${a[5]}, en dat allemaal omdat ${a[6]}.`}
+
+// Verhaal s krijgt voor vraag i het antwoord van speler (s - i): zo schrijft iedereen door elkaar.
+function maakVerhalen(){
+ const d=H.deelnemers.filter(id=>H.antwoorden[id]), n=d.length;
+ H.deelnemers=d;
+ H.verhalen=d.map((_,s)=>zin(VRAGEN.map((_,i)=>H.antwoorden[d[((s-i)%n+n)%n]][i])));
+ H.fase='verhaal';H.nr=0;
+}
+
+function verwerk(van,m){
+ if(!m||typeof m!=='object')return;
+ if(m.t==='join'){
+  const n=String(m.naam||'').trim().slice(0,20);if(!n)return;
+  H.namen[van]=n;
+ }
+ if(!H.namen[van])return;
+ if(m.t==='start'&&H.fase!=='invullen'){
+  H.deelnemers=Object.keys(H.namen).filter(id=>id===mijnId||lijnen.get(id)?.open);
+  H.antwoorden={};H.fase='invullen';H.ronde++;
+ }
+ if(m.t==='antw'&&H.fase==='invullen'&&m.ronde===H.ronde&&H.deelnemers.includes(van)&&Array.isArray(m.antw)&&m.antw.length===VRAGEN.length){
+  H.antwoorden[van]=m.antw.map(x=>String(x).slice(0,100));
+  if(H.deelnemers.every(id=>H.antwoorden[id]))maakVerhalen();
+ }
+ if(m.t==='verder'&&van===mijnId&&H.fase==='invullen'&&Object.keys(H.antwoorden).length)maakVerhalen();
+ if(m.t==='volgende'&&H.fase==='verhaal'&&m.nr===H.nr&&(van===mijnId||van===H.deelnemers[H.nr])){
+  if(H.nr<H.verhalen.length-1)H.nr++;else H.fase='einde';
+ }
+ zendAlles();
+}
+
+function beeld(id){
+ const f=H.fase, mee=H.deelnemers.includes(id);
+ return {fase:f,ronde:H.ronde,
+  spelers:Object.keys(H.namen).filter(i=>i===mijnId||lijnen.get(i)?.open).map(i=>H.namen[i]),
+  mee, ingestuurd:!!H.antwoorden[id],
+  wachtOp:f==='invullen'?H.deelnemers.filter(i=>!H.antwoorden[i]).map(i=>H.namen[i]):[],
+  nr:H.nr, totaal:H.verhalen.length,
+  verhaal:f==='verhaal'?H.verhalen[H.nr]:null,
+  lezer:f==='verhaal'?H.namen[H.deelnemers[H.nr]]:null,
+  ikLees:f==='verhaal'&&H.deelnemers[H.nr]===id,
+  alle:f==='einde'?H.verhalen:[]};
+}
+
+function zendAlles(){
+ opslag.set('host',{code,H});
+ for(const [id,c] of lijnen)if(c.open&&H.namen[id])c.send(beeld(id));
+ staat=beeld(mijnId);teken();
+}
+
+function startHost(oud){
+ isHost=true;
+ const letters='ABCDEFGHJKLMNPQRSTUVWXYZ';
+ code=oud?oud.code:Array.from({length:5},()=>letters[Math.floor(Math.random()*letters.length)]).join('');
+ H=oud?oud.H:{fase:'lobby',ronde:0,namen:{},deelnemers:[],antwoorden:{},verhalen:[],nr:0};
+ H.namen[mijnId]=naam;
+ history.replaceState(null,'','#'+code);
+ balk.textContent='Spel openen…';
+ peer=new Peer(PRE+code,window.PEER_OPTS);
+ peer.on('open',()=>{balk.textContent='Spelcode: '+code;zendAlles()});
+ peer.on('connection',c=>{
+  let id=null;
+  c.on('data',m=>{
+   if(m&&m.t==='join'){const nieuw=String(m.id||'').slice(0,20);if(!nieuw||nieuw===mijnId)return;id=nieuw;lijnen.set(id,c)}
+   if(id)verwerk(id,m);
+  });
+  c.on('close',()=>{if(id&&lijnen.get(id)===c){lijnen.delete(id);zendAlles()}});
+ });
+ peer.on('disconnected',()=>setTimeout(()=>{if(!peer.destroyed)peer.reconnect()},2000));
+ peer.on('error',e=>{
+  if(e.type==='unavailable-id'){balk.textContent='Even wachten op de oude verbinding…';peer.destroy();setTimeout(()=>startHost({code,H}),3000)}
+  else balk.textContent='Verbindingsprobleem ('+e.type+')';
+ });
+}
+
+// ---------- meedoen ----------
+function startGast(c){
+ code=c;history.replaceState(null,'','#'+code);
+ balk.textContent='Verbinden met spel '+code+'…';
+ peer=new Peer(window.PEER_OPTS);
+ peer.on('open',verbind);
+ peer.on('disconnected',()=>setTimeout(()=>{if(!peer.destroyed)peer.reconnect()},2000));
+ peer.on('error',e=>{balk.textContent=e.type==='peer-unavailable'?'Spel '+code+' niet gevonden. Staat het bij de spelleider open?':'Verbindingsprobleem ('+e.type+')'});
+ setInterval(()=>{if(peer.open&&!(verbinding&&verbinding.open))verbind()},4000);
+}
+function verbind(){
+ if(verbinding)verbinding.close();
+ const c=verbinding=peer.connect(PRE+code,{reliable:true});
+ c.on('open',()=>{balk.textContent='Spelcode: '+code;c.send({t:'join',id:mijnId,naam})});
+ c.on('data',m=>{staat=m;teken()});
+ c.on('close',()=>{if(c===verbinding)balk.textContent='Verbinding weg, opnieuw proberen…'});
+}
+function stuur(m){
+ if(isHost)verwerk(mijnId,m);
+ else if(verbinding&&verbinding.open)verbinding.send(m);
+ else balk.textContent='Geen verbinding, probeer zo nog eens.';
+}
+
+// ---------- schermen ----------
+function begin(){
+ const n=veld('Je naam',naam);n.maxLength=20;
+ const c=veld('Spelcode (om mee te doen)',location.hash.slice(1).toUpperCase());
+ const fout=el('p');
+ const klaar=()=>{naam=n.value.trim();if(!naam){fout.textContent='Vul eerst je naam in.';return false}opslag.set('naam',naam);return true};
+ const nodes=[n,c,
+  knop('Doe mee',()=>{if(!klaar())return;const k=c.value.trim().toUpperCase();if(!k){fout.textContent='Vul de spelcode in.';return}toon();startGast(k)}),
+  knop('Nieuw spel (ik ben spelleider)',()=>{if(!klaar())return;toon();startHost()},'alt'),fout];
+ const oud=opslag.get('host');
+ if(oud&&oud.code)nodes.push(knop('Mijn spel '+oud.code+' hervatten',()=>{if(!klaar())return;toon();startHost(oud)},'alt'));
+ toon(...nodes);
+}
+
+function invulscherm(){
+ const k='antw-'+code+'-'+staat.ronde, antw=opslag.get(k)||[];
+ const stap=()=>{
+  const i=antw.length, [vraag,hint,pre]=VRAGEN[i];
+  const f=el('form'), inp=veld(hint), fout=el('p');
+  f.append(el('small','Vraag '+(i+1)+' van '+VRAGEN.length),el('h2',vraag),inp,fout,el('button',i===VRAGEN.length-1?'Verstuur':'Volgende'));
+  f.onsubmit=e=>{e.preventDefault();
+   let t=inp.value.trim().replace(/\s+/g,' ').replace(/[.,;!]+$/,'');
+   if(pre)t=t.replace(new RegExp('^(en dan )?'+pre+'(\\s+|$)','i'),'');
+   if(!t){fout.textContent='Vul eerst iets in.';return}
+   antw.push(t);opslag.set(k,antw);
+   if(antw.length<VRAGEN.length)stap();else{stuur({t:'antw',ronde:staat.ronde,antw});wacht()}
+  };
+  toon(f);inp.focus();
+ };
+ const wacht=()=>toon(el('h2','Verstuurd!'),el('p','Wacht op de anderen.'),knop('Opnieuw versturen',()=>stuur({t:'antw',ronde:staat.ronde,antw}),'alt'));
+ antw.length<VRAGEN.length?stap():wacht();
+}
+
+function deelknop(){
+ const link=location.href;
+ const b=knop('Deel de uitnodigingslink',async()=>{
+  try{if(navigator.share)await navigator.share({title:'Doorgeefverhaal',url:link});else{await navigator.clipboard.writeText(link);b.textContent='Link gekopieerd!'}}catch(e){}
+ },'alt');
+ return b;
+}
+
+function teken(){
+ const s=staat;if(!s)return;
+ let extra=document.getElementById('extra');
+ const nieuw=[s.fase,s.ronde,s.nr,s.mee,s.fase==='lobby'?s.spelers.join():''].join('|');
+ if(nieuw!==sleutel){
+  sleutel=nieuw;
+  if(s.fase==='lobby'){
+   toon(el('h2','Spelcode: '+code),el('p','Meedoen: '+s.spelers.join(', ')),knop('Start de ronde',()=>stuur({t:'start'})),deelknop());
+  }else if(s.fase==='invullen'){
+   if(s.mee&&!s.ingestuurd)invulscherm();
+   else toon(el('h2',s.mee?'Verstuurd!':'Er is al een ronde bezig'),el('p','Even wachten.'));
+   extra=el('div');extra.id='extra';app.after(extra);
+  }else if(s.fase==='verhaal'){
+   const n=[el('small','Verhaal '+(s.nr+1)+' van '+s.totaal),el('h2',s.ikLees?'Jij leest voor!':s.lezer+' leest voor'),el('p',s.verhaal,'verhaal')];
+   if(s.ikLees||isHost)n.push(knop(s.nr+1<s.totaal?'Volgende verhaal':'Alle verhalen bekijken',()=>stuur({t:'volgende',nr:s.nr})));
+   toon(...n);
+  }else{
+   toon(el('h2','Alle verhalen'),...s.alle.map(v=>el('p',v)),knop('Nieuwe ronde',()=>stuur({t:'start'})));
+  }
+ }
+ // Wie nog bezig is staat los onderaan, zodat typen niet wordt onderbroken.
+ extra=document.getElementById('extra');
+ if(extra){
+  if(s.fase!=='invullen'){extra.remove();return}
+  extra.replaceChildren(el('small','Nog bezig: '+s.wachtOp.join(', ')));
+  if(isHost&&s.wachtOp.length<H.deelnemers.length)extra.append(knop('Ga verder zonder de rest',()=>stuur({t:'verder'}),'alt'));
+ }
+}
+
+if(window.Peer)begin();else toon(el('p','Kon PeerJS niet laden. Controleer je internet en herlaad.'));
+</script>
+</body>
+</html>
